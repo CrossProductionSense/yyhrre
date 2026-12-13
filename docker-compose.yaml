@@ -1,0 +1,249 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+# Keep this name: volumes are prefixed with it, and the MPC key shares of installs made
+# from the old dev/ folder live in dev_mpcium-node*-db.
+name: dev
+
+services:
+  migrate:
+    image: docker.io/fystackio/apex-migrate:0.6.0
+    container_name: migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - ENVIRONMENT=dev
+      - DB_USER=postgres
+      - DB_PASSWORD=mysecretpassword
+      - DB_NAME=custody
+      # Networks added to the database. Safe to change and run again; empty adds none.
+      - SEED_NETWORKS=${SEED_NETWORKS-ETHER_SEPOLIA_TESTNET,BASE_SEPOLIA_TESTNET,TRON_SHASTA_TESTNET}
+    restart: "no"
+    networks:
+      - apex
+    volumes:
+      - ./config.yaml:/root/config.yaml:ro
+
+  apex:
+    image: docker.io/fystackio/apex-ce:0.6.0
+    container_name: apex
+    ports:
+      - "127.0.0.1:8150:8150"
+    environment:
+      - ENVIRONMENT=dev
+      - NATS_URL=nats://nats-server:4222
+      - CONSUL_ADDRESS=consul:8500
+      - ENCRYPTION_KEY=82441c6785f53e02dbf97db9db2107ad # can replace with your ENCRYPTION_KEY
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      nats-server:
+        condition: service_started
+      consul:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - apex
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+
+  multichain-indexer:
+    image: docker.io/fystackio/multichain-indexer:1.1.0
+    container_name: multichain-indexer
+    command: ["index", "--debug", "--catchup", "--manual"]
+    restart: unless-stopped
+    networks:
+      - apex
+    volumes:
+      - ./config.indexer.yaml:/app/configs/config.yaml:ro
+
+  fystack-ui-community:
+    image: docker.io/fystackio/fystack-ui-ce:0.6.0
+    container_name: fystack-ui-community
+    ports:
+      - "127.0.0.1:8015:8080"
+    environment:
+      - API_BASE_URL=${API_BASE_URL:-http://localhost:8150}
+    restart: unless-stopped
+    networks:
+      - apex
+
+  postgres:
+    image: postgres:19 # a new major version cannot read the existing database
+    container_name: postgres_fystack
+    ports:
+      - "127.0.0.1:5433:5432"
+    environment:
+      POSTGRES_PASSWORD: mysecretpassword
+      POSTGRES_DB: custody
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: always
+    networks:
+      - apex
+
+  redis:
+    image: redis/redis-stack-server:latest
+    container_name: redis_fystack
+    ports:
+      - "127.0.0.1:6380:6379"
+    environment:
+      - REDIS_ARGS=--requirepass 6s9H5G9o4p5Fz25K9RyWd6eOryU8nQ
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: always
+    networks:
+      - apex
+
+  nats-server:
+    image: nats:latest
+    container_name: nats-server_fystack
+    command: -js -sd /data --http_port 8222
+    volumes:
+      - nats-data:/data
+    ports:
+      - "127.0.0.1:4223:4222"
+      - "127.0.0.1:8223:8222"
+      - "127.0.0.1:6223:6222"
+    tty: true
+    restart: always
+    networks:
+      - apex
+
+  consul:
+    image: consul:1.15.4
+    container_name: consul_fystack
+    ports:
+      - "127.0.0.1:8501:8500"
+      - "127.0.0.1:8602:8600/udp"
+    command: "agent -server -ui -node=server-1 -bootstrap-expect=1 -client=0.0.0.0"
+    volumes:
+      - consul-data:/consul/data # the MPC nodes keep each wallet's key info here and need it to sign
+    healthcheck:
+      test: ["CMD", "consul", "operator", "raft", "list-peers"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: always
+    networks:
+      - apex
+  ## MPCIUM
+  # The nodes run as user 65532 and new volumes belong to root.
+  mpcium-init:
+    image: consul:1.15.4
+    container_name: mpcium-init
+    user: "0:0"
+    entrypoint: ["chown", "-R", "65532:65532", "/volumes"]
+    restart: "no"
+    network_mode: none
+    volumes:
+      - mpcium-node0-db:/volumes/node0-db
+      - mpcium-node0-backups:/volumes/node0-backups
+      - mpcium-node1-db:/volumes/node1-db
+      - mpcium-node1-backups:/volumes/node1-backups
+      - mpcium-node2-db:/volumes/node2-db
+      - mpcium-node2-backups:/volumes/node2-backups
+
+  mpcium0:
+    image: docker.io/fystackio/mpcium:0.4.1
+    container_name: mpcium-node0
+    command: ["start", "-n", "node0", "--peers", "/app/peers.json"]
+    environment:
+      - NODE_NAME=node0
+    volumes:
+      - ./node-configs/node0/config.yaml:/app/config.yaml:ro
+      - ./node-configs/node0/identity:/app/identity:ro
+      - ./node-configs/node0/peers.json:/app/peers.json:ro
+      - mpcium-node0-db:/app/node0 # the key shares
+      - mpcium-node0-backups:/app/backups
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      mpcium-init:
+        condition: service_completed_successfully
+      nats-server:
+        condition: service_started
+      consul:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - apex
+
+  mpcium1:
+    image: docker.io/fystackio/mpcium:0.4.1
+    container_name: mpcium-node1
+    command: ["start", "-n", "node1", "--peers", "/app/peers.json"]
+    environment:
+      - NODE_NAME=node1
+    volumes:
+      - ./node-configs/node1/config.yaml:/app/config.yaml:ro
+      - ./node-configs/node1/identity:/app/identity:ro
+      - ./node-configs/node1/peers.json:/app/peers.json:ro
+      - mpcium-node1-db:/app/node1 # the key shares
+      - mpcium-node1-backups:/app/backups
+    ports:
+      - "127.0.0.1:8081:8080"
+    depends_on:
+      mpcium-init:
+        condition: service_completed_successfully
+      nats-server:
+        condition: service_started
+      consul:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - apex
+
+  mpcium2:
+    image: docker.io/fystackio/mpcium:0.4.1
+    container_name: mpcium-node2
+    command: ["start", "-n", "node2", "--peers", "/app/peers.json"]
+    environment:
+      - NODE_NAME=node2
+    volumes:
+      - ./node-configs/node2/config.yaml:/app/config.yaml:ro
+      - ./node-configs/node2/identity:/app/identity:ro
+      - ./node-configs/node2/peers.json:/app/peers.json:ro
+      - mpcium-node2-db:/app/node2 # the key shares
+      - mpcium-node2-backups:/app/backups
+    ports:
+      - "127.0.0.1:8082:8080"
+    depends_on:
+      mpcium-init:
+        condition: service_completed_successfully
+      nats-server:
+        condition: service_started
+      consul:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - apex
+
+volumes:
+  postgres-data:
+  redis-data:
+  nats-data:
+  consul-data:
+  mpcium-node0-db:
+  mpcium-node0-backups:
+  mpcium-node1-db:
+  mpcium-node1-backups:
+  mpcium-node2-db:
+  mpcium-node2-backups:
+
+networks:
+  apex:
+    driver: bridge
